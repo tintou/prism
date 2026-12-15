@@ -1,6 +1,7 @@
 import logging
 
 from prism.misc.models import Agency
+from prism.output.gtfs.builders.wikidata import get_wikidata_info
 
 
 def build_agencies(osm_lines, config):
@@ -15,9 +16,11 @@ def build_agencies(osm_lines, config):
         alt_tag_tag_for_agency_name = "operator"
 
     agencies = {}
+    wikidata_ids = {}
 
     for osm_line in osm_lines:
-        if not osm_line.tags.get(tag_for_agency_name):
+        agency_key = get_agency_key(osm_line, tag_for_agency_name)
+        if not agency_key:
             logging.warning(
                 "OSM QA : Missing {} on OSM line {}".format(
                     tag_for_agency_name, osm_line.id
@@ -25,23 +28,39 @@ def build_agencies(osm_lines, config):
             )
             agencies["default_agency"] = default_agency
             continue
-        agency_name = osm_line.tags.get(tag_for_agency_name)
-        if not agency_name in agencies:
-            agencies[agency_name] = Agency(
-                agency_name,
-                default_agency.agency_url,
-                agency_name,
+
+        if not agency_key in agencies:
+            agencies[agency_key] = Agency(
+                agency_key,
+                None,
+                osm_line.tags.get(tag_for_agency_name) or None,
                 default_agency.agency_timezone,
                 default_agency.agency_lang,
             )
+        wikidata_id = osm_line.tags.get("{}:wikidata".format(tag_for_agency_name))
+        if wikidata_id:
+            wikidata_ids.setdefault(agency_key, wikidata_id)
         website = osm_line.tags.get(
             "{}:website".format(tag_for_agency_name)
         ) or osm_line.tags.get("{}:website".format(alt_tag_tag_for_agency_name))
         if website:
-            agencies[agency_name] = agencies[agency_name]._replace(agency_url=website)
+            agencies[agency_key] = agencies[agency_key]._replace(agency_url=website)
 
-    for agency in agencies.values():
-        yield agency
+    for agency_key, agency in agencies.items():
+        if agency is default_agency:
+            yield agency
+            continue
+
+        wikidata_id = wikidata_ids.get(agency_key)
+        wikidata_label, wikidata_website = None, None
+        if wikidata_id and (agency.agency_name is None or agency.agency_url is None):
+            wikidata_label, wikidata_website = get_wikidata_info(wikidata_id)
+        yield agency._replace(
+            agency_name=agency.agency_name or wikidata_label or agency_key,
+            agency_url=agency.agency_url
+            or wikidata_website
+            or default_agency.agency_url,
+        )
 
 
 def get_agency_id(osm_line, config):
@@ -54,6 +73,9 @@ def get_agency_id(osm_line, config):
     if use_network_as_agency:
         tag_for_agency_id = "network"
 
-    if osm_line.tags.get(tag_for_agency_id):
-        return osm_line.tags.get(tag_for_agency_id)
-    return default_agency.agency_id
+    return get_agency_key(osm_line, tag_for_agency_id) or default_agency.agency_id
+
+
+def get_agency_key(osm_line, tag):
+    """Agency id: the tag value, or the wikidata id of that tag as a fallback"""
+    return osm_line.tags.get(tag) or osm_line.tags.get("{}:wikidata".format(tag))

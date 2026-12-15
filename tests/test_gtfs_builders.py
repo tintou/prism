@@ -1,3 +1,119 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from prism.misc.config import Configuration
+from prism.output.gtfs.builders import agency_builder
+
+
+@pytest.mark.parametrize(
+    "use_network, tags, expected_qid",
+    [
+        (False, {"operator": "Agency", "network:wikidata": "Q2"}, None),
+        (True, {"network": "Agency", "operator:wikidata": "Q2"}, None),
+        (
+            False,
+            {"operator": "Agency", "operator:wikidata": "Q1", "network:wikidata": "Q2"},
+            "Q1",
+        ),
+        (
+            True,
+            {"network": "Agency", "network:wikidata": "Q1", "operator:wikidata": "Q2"},
+            "Q1",
+        ),
+    ],
+)
+def test_agency_wikidata_matches_selected_tag(
+    monkeypatch, use_network, tags, expected_qid
+):
+    get_info = Mock(side_effect=lambda qid: ("Agency", "https://example.com/" + qid))
+    monkeypatch.setattr(agency_builder, "get_wikidata_info", get_info)
+    config = Configuration({}).data
+    config["use_network_as_agency"] = use_network
+    line = SimpleNamespace(id=1, tags=tags)
+
+    agency = list(agency_builder.build_agencies([line], config))[0]
+
+    if expected_qid:
+        get_info.assert_called_once_with(expected_qid)
+    else:
+        get_info.assert_not_called()
+    assert agency.agency_url == (
+        "https://example.com/" + expected_qid
+        if expected_qid
+        else config["default_agency_to_use"].agency_url
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_agency_uses_wikidata_from_any_line(monkeypatch, reverse):
+    monkeypatch.setattr(
+        agency_builder,
+        "get_wikidata_info",
+        Mock(return_value=("Agency", "https://wikidata.example")),
+    )
+    tags = [{"operator": "Agency"}, {"operator": "Agency", "operator:wikidata": "Q1"}]
+    if reverse:
+        tags.reverse()
+    lines = [SimpleNamespace(id=i, tags=value) for i, value in enumerate(tags)]
+
+    agency = list(agency_builder.build_agencies(lines, Configuration({}).data))[0]
+
+    assert agency.agency_url == "https://wikidata.example"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_agency_website_takes_precedence_over_wikidata(monkeypatch, reverse):
+    get_info = Mock(return_value=("Agency", "https://wikidata.example"))
+    monkeypatch.setattr(agency_builder, "get_wikidata_info", get_info)
+    tags = [
+        {"operator:wikidata": "Q1", "operator:website": "https://osm.example"},
+        {"operator:wikidata": "Q1"},
+    ]
+    if reverse:
+        tags.reverse()
+    lines = [SimpleNamespace(id=i, tags=value) for i, value in enumerate(tags)]
+
+    agency = list(agency_builder.build_agencies(lines, Configuration({}).data))[0]
+
+    get_info.assert_called_once_with("Q1")
+    assert agency.agency_name == "Agency"
+    assert agency.agency_url == "https://osm.example"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_complete_agency_does_not_fetch_wikidata(monkeypatch, reverse):
+    get_info = Mock(return_value=(None, None))
+    monkeypatch.setattr(agency_builder, "get_wikidata_info", get_info)
+    tags = [
+        {"operator": "Agency", "operator:wikidata": "Q1"},
+        {"operator": "Agency", "operator:website": "https://osm.example"},
+    ]
+    if reverse:
+        tags.reverse()
+    lines = [SimpleNamespace(id=i, tags=value) for i, value in enumerate(tags)]
+
+    agency = list(agency_builder.build_agencies(lines, Configuration({}).data))[0]
+
+    get_info.assert_not_called()
+    assert agency.agency_url == "https://osm.example"
+
+
+def test_missing_wikidata_values_use_defaults(monkeypatch):
+    monkeypatch.setattr(
+        agency_builder, "get_wikidata_info", Mock(return_value=(None, None))
+    )
+    config = Configuration({}).data
+    line = SimpleNamespace(id=1, tags={"operator:wikidata": "Q1"})
+
+    agency = list(agency_builder.build_agencies([line], config))[0]
+
+    assert agency.agency_id == agency_builder.get_agency_id(line, config) == "Q1"
+    assert agency.agency_name == "Q1"
+    assert agency.agency_url == config["default_agency_to_use"].agency_url
+
+
 def test_gtfs_stops_builder_without_config(osm_transit_data):
     stops = [elem for elem in osm_transit_data.gtfs_stops]
     assert len(stops) == 111, "Wrong number of stops"
